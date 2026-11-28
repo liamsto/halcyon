@@ -38,8 +38,10 @@ static KERNEL_SATP: AtomicUsize = AtomicUsize::new(0);
 /// - kernel code is rwx
 /// - kernel constants are read only,
 /// - everything else as rw
-/// Nothing else is mapped, so device memory faults. RAM that isn't the kernel image, the device tree,
-/// or reserved by the device tree then backs the kernel heap.
+///
+/// The registers of the PLIC get identity mapped are rw too. Nothing else is mapped, so other devices
+/// will be memory faults. RAM that isn't the kernel image, the device tree, or reserved by the device tree
+/// goes to the kernel's heap.
 ///
 /// # Safety
 /// - Must be called once, on the boot hart, after
@@ -50,8 +52,9 @@ static KERNEL_SATP: AtomicUsize = AtomicUsize::new(0);
 ///   the device tree.
 ///
 /// # Panics
-/// Panics if the device tree has no usable memory, if memory doesn't fit the lower half of the
-/// Sv39 address space, or if the hart doesn't support Sv39.
+/// Panics if the device tree has no usable memory, mem/PLIC doesn't fit the lower
+/// half of the Sv39 address space, if PLIC overlaps memory, or if the hart doesn't support
+/// Sv39.
 pub unsafe fn init(info: &dtb::Info<'_>) {
     let kernel = (&raw const __kernel_start).addr()..(&raw const __kernel_end).addr();
     let text_end = (&raw const __text_end).addr();
@@ -110,6 +113,12 @@ pub unsafe fn init(info: &dtb::Info<'_>) {
             }
         }
     }
+    if let Some(plic) = &info.plic {
+        let reg = addr_range(&plic.reg);
+        let pages = reg.start / PAGE_SIZE * PAGE_SIZE..reg.end.next_multiple_of(PAGE_SIZE);
+        // SAFETY: same as above
+        unsafe { paging::map(root, pages, Access::ReadWrite, &mut frames) };
+    }
 
     let satp = paging::satp(root);
     KERNEL_SATP.store(satp, Ordering::Release);
@@ -135,7 +144,7 @@ pub unsafe fn init_hart() {
     unsafe { paging::activate(satp) };
 }
 
-fn addr_range(range: &dtb::Range) -> Range<usize> {
+pub(crate) fn addr_range(range: &dtb::Range) -> Range<usize> {
     let base = usize::try_from(range.base).expect("physical addresses fit in usize on RV64");
     let size = usize::try_from(range.size).expect("physical sizes fit in usize on RV64");
     base..base.saturating_add(size)
