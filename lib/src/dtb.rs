@@ -1,6 +1,6 @@
 //! Flattened device tree parsing.
 
-use crate::cpu::MAX_CPUS;
+use crate::{cpu::MAX_CPUS, trap};
 use core::{ptr, slice, str};
 
 const FDT_MAGIC: u32 = 0xD00D_FEED;
@@ -35,6 +35,7 @@ pub enum Error {
     TooManyMemreserve,
     TooManyHarts,
     HartTooLarge,
+    BadPlic,
 }
 
 #[derive(Copy, Clone)]
@@ -47,16 +48,29 @@ impl Range {
     const EMPTY: Self = Self { base: 0, size: 0 };
 }
 
+/// A platform-level interrupt controller.
+#[derive(Copy, Clone)]
+pub struct Plic {
+    /// Where the registers are.
+    pub reg: Range,
+    /// Highest interrupt source ID. IDs start at 1.
+    pub sources: u32,
+}
+
 pub struct Info<'a> {
     /// The whole device tree blob.
     pub blob: &'a [u8],
     pub model: Option<&'a str>,
     pub boot_cpuid: u32,
+    /// The first PLIC in the tree.
+    pub plic: Option<Plic>,
     mem: [Range; MAX_RANGES],
     mem_len: usize,
     memreserve: [Range; MAX_RANGES],
     memreserve_len: usize,
     harts: [usize; MAX_CPUS],
+    /// The context of `plic` that interrupts each hart in `harts`.
+    plic_contexts: [Option<u32>; MAX_CPUS],
     hart_len: usize,
 }
 
@@ -66,11 +80,13 @@ impl<'a> Info<'a> {
             blob,
             model: None,
             boot_cpuid,
+            plic: None,
             mem: [Range::EMPTY; MAX_RANGES],
             mem_len: 0,
             memreserve: [Range::EMPTY; MAX_RANGES],
             memreserve_len: 0,
             harts: [0; MAX_CPUS],
+            plic_contexts: [None; MAX_CPUS],
             hart_len: 0,
         }
     }
@@ -87,6 +103,12 @@ impl<'a> Info<'a> {
 
     pub fn harts(&self) -> &[usize] {
         &self.harts[..self.hart_len]
+    }
+
+    /// Returns the context of [`plic`](Self::plic) that raises supervisor interrupts on `hart`.
+    pub fn plic_context(&self, hart: usize) -> Option<u32> {
+        let idx = self.harts().iter().position(|&other| other == hart)?;
+        self.plic_contexts[idx]
     }
 
     const fn push_mem(&mut self, range: Range) -> Result<(), Error> {
@@ -109,9 +131,10 @@ impl<'a> Info<'a> {
         Ok(())
     }
 
-    fn push_hart(&mut self, hart: usize) -> Result<(), Error> {
-        if self.harts[..self.hart_len].contains(&hart) {
-            return Ok(());
+    /// Returns the index of `hart` in `harts`.
+    fn push_hart(&mut self, hart: usize) -> Result<usize, Error> {
+        if let Some(idx) = self.harts().iter().position(|&other| other == hart) {
+            return Ok(idx);
         }
 
         if self.hart_len == self.harts.len() {
@@ -120,7 +143,7 @@ impl<'a> Info<'a> {
 
         self.harts[self.hart_len] = hart;
         self.hart_len += 1;
-        Ok(())
+        Ok(self.hart_len - 1)
     }
 }
 
@@ -140,6 +163,9 @@ enum Kind {
     Memory,
     Reserved,
     Cpu,
+    /// The IC built into a hart.
+    CpuIntc,
+    Plic,
 }
 
 #[derive(Copy, Clone)]
@@ -152,6 +178,13 @@ struct Node<'a> {
     kind: Kind,
     reg: Option<&'a [u8]>,
     status: Option<&'a str>,
+    phandle: Option<u32>,
+    /// Phandle of the `CpuIntc` child of a `Cpu` node.
+    intc: Option<u32>,
+    /// `riscv,ndev` of a `Plic` node.
+    ndev: Option<u32>,
+    /// `interrupts-extended` of a `Plic` node.
+    irqs: Option<&'a [u8]>,
 }
 
 impl<'a> Node<'a> {
@@ -164,16 +197,27 @@ impl<'a> Node<'a> {
         kind: Kind::Other,
         reg: None,
         status: None,
+        phandle: None,
+        intc: None,
+        ndev: None,
+        irqs: None,
     };
 }
 
-struct Parser<'a> {
+/// The big parts are borrowed, so that building a parser doesn't copy them around the stack.
+/// TODO: idk if this is super sustainable long term. Need to either raise the stack size
+/// or be smarter with our stack allocations, because right now we don't have much headroom.
+struct Parser<'p, 'a> {
     structure: &'a [u8],
     strings: &'a [u8],
     pos: usize,
-    stack: [Node<'a>; MAX_DEPTH],
+    stack: &'p mut [Node<'a>; MAX_DEPTH],
     depth: usize,
-    info: Info<'a>,
+    /// Phandle of the `CpuIntc` of each hart in `info.harts`.
+    intcs: [Option<u32>; MAX_CPUS],
+    /// The first PLIC node in the tree.
+    plic: Option<Node<'a>>,
+    info: &'p mut Info<'a>,
 }
 
 /// Parses a flattened device tree passed by the SBI in `a1`.
@@ -200,11 +244,15 @@ pub unsafe fn parse<'a>(addr: usize) -> Result<Info<'a>, Error> {
         structure,
         strings,
         pos: 0,
-        stack: [Node::EMPTY; MAX_DEPTH],
+        stack: &mut [Node::EMPTY; MAX_DEPTH],
         depth: 0,
-        info,
+        intcs: [None; MAX_CPUS],
+        plic: None,
+        info: &mut info,
     }
-    .parse()
+    .parse()?;
+
+    Ok(info)
 }
 
 unsafe fn read_header(base: *const u8) -> Result<Header, Error> {
@@ -267,8 +315,8 @@ fn parse_reserve<'a>(blob: &[u8], mut off: usize, info: &mut Info<'a>) -> Result
     }
 }
 
-impl<'a> Parser<'a> {
-    fn parse(mut self) -> Result<Info<'a>, Error> {
+impl<'a> Parser<'_, 'a> {
+    fn parse(mut self) -> Result<(), Error> {
         while self.pos < self.structure.len() {
             match self.take_be32()? {
                 FDT_BEGIN_NODE => self.begin_node()?,
@@ -280,7 +328,7 @@ impl<'a> Parser<'a> {
                         return Err(Error::BadStruct);
                     }
 
-                    return Ok(self.info);
+                    return self.parse_plic();
                 }
                 token => return Err(Error::BadToken(token)),
             }
@@ -315,15 +363,12 @@ impl<'a> Parser<'a> {
             name,
             parent_addr,
             parent_size,
-            addr_cells: DEFAULT_ADDR_CELLS,
-            size_cells: DEFAULT_SIZE_CELLS,
             kind: match self.depth {
                 // Firmware describes the memory it keeps for itself here.
                 2 if self.stack[1].name == "reserved-memory" => Kind::Reserved,
                 _ => kind_from_name(name),
             },
-            reg: None,
-            status: None,
+            ..Node::EMPTY
         };
         self.depth += 1;
         Ok(())
@@ -344,6 +389,18 @@ impl<'a> Parser<'a> {
             Kind::Memory => self.parse_mem(node, Info::push_mem),
             Kind::Reserved => self.parse_mem(node, Info::push_memreserve),
             Kind::Cpu => self.parse_cpu(node),
+            Kind::CpuIntc => {
+                // The parent is the hart this controller belongs to.
+                if let Some(cpu) = self.stack[..self.depth].last_mut() {
+                    cpu.intc = node.phandle;
+                }
+                Ok(())
+            }
+            Kind::Plic => {
+                // Parsed this last because the harts it refers to can come later
+                self.plic.get_or_insert(node);
+                Ok(())
+            }
             Kind::Other => Ok(()),
         }
     }
@@ -369,8 +426,15 @@ impl<'a> Parser<'a> {
         let node = &mut self.stack[self.depth - 1];
 
         match name {
-            "#address-cells" => node.addr_cells = one_cell(value)?,
-            "#size-cells" => node.size_cells = one_cell(value)?,
+            "#address-cells" => node.addr_cells = one_cell(value)? as usize,
+            "#size-cells" => node.size_cells = one_cell(value)? as usize,
+            "compatible" => {
+                if has_str(value, "riscv,cpu-intc") {
+                    node.kind = Kind::CpuIntc;
+                } else if has_str(value, "sifive,plic-1.0.0") || has_str(value, "riscv,plic0") {
+                    node.kind = Kind::Plic;
+                }
+            }
             "device_type" => match first_str(value)? {
                 Some("memory") => node.kind = Kind::Memory,
                 Some("cpu") => node.kind = Kind::Cpu,
@@ -379,6 +443,9 @@ impl<'a> Parser<'a> {
             "model" if is_root => self.info.model = first_str(value)?,
             "reg" => node.reg = Some(value),
             "status" => node.status = first_str(value)?,
+            "phandle" => node.phandle = Some(one_cell(value)?),
+            "riscv,ndev" => node.ndev = Some(one_cell(value)?),
+            "interrupts-extended" => node.irqs = Some(value),
             _ => {}
         }
 
@@ -403,7 +470,7 @@ impl<'a> Parser<'a> {
             let base = read_cells(reg, &mut off, node.parent_addr)?;
             let size = read_cells(reg, &mut off, node.parent_size)?;
             if size != 0 {
-                push(&mut self.info, Range { base, size })?;
+                push(self.info, Range { base, size })?;
             }
         }
 
@@ -425,7 +492,48 @@ impl<'a> Parser<'a> {
             let _ = read_cells(reg, &mut off, node.parent_size)?;
 
             let hart = usize::try_from(hart).map_err(|_| Error::HartTooLarge)?;
-            self.info.push_hart(hart)?;
+            let idx = self.info.push_hart(hart)?;
+            self.intcs[idx] = node.intc;
+        }
+
+        Ok(())
+    }
+
+    fn parse_plic(&mut self) -> Result<(), Error> {
+        let Some(node) = self.plic else {
+            return Ok(());
+        };
+        let (Some(reg), Some(sources), Some(irqs)) = (node.reg, node.ndev, node.irqs) else {
+            return Err(Error::BadPlic);
+        };
+
+        let mut off = 0;
+        let base = read_cells(reg, &mut off, node.parent_addr)?;
+        let size = read_cells(reg, &mut off, node.parent_size)?;
+        self.info.plic = Some(Plic {
+            reg: Range { base, size },
+            sources,
+        });
+
+        // the phandle of a hart's interrupt controller, then the interrupt the context raises on that hart.
+        let (entries, rest) = irqs.as_chunks::<8>();
+        if !rest.is_empty() {
+            return Err(Error::BadPlic);
+        }
+
+        for (id, entry) in entries.iter().enumerate() {
+            let phandle = be32(entry, 0)?;
+            let irq = be32(entry, 4)?;
+            // The other contexts interrupt machine mode or aren't wired up.
+            if irq as usize != trap::S_EXTERNAL {
+                continue;
+            }
+
+            // Disabled harts are left out of `intcs`.
+            if let Some(idx) = self.intcs.iter().position(|&intc| intc == Some(phandle)) {
+                let id = u32::try_from(id).map_err(|_| Error::BadPlic)?;
+                self.info.plic_contexts[idx] = Some(id);
+            }
         }
 
         Ok(())
@@ -457,12 +565,19 @@ fn base_name(name: &str) -> &str {
         .map_or(name, |at| &name[..at])
 }
 
-fn one_cell(value: &[u8]) -> Result<usize, Error> {
+fn one_cell(value: &[u8]) -> Result<u32, Error> {
     if value.len() != 4 {
         return Err(Error::BadCells);
     }
 
-    Ok(be32(value, 0)? as usize)
+    be32(value, 0)
+}
+
+/// Returns `true` if the string list `value` has the entry `s`.
+fn has_str(value: &[u8], s: &str) -> bool {
+    value
+        .split(|&byte| byte == 0)
+        .any(|entry| entry == s.as_bytes())
 }
 
 fn read_cells(buf: &[u8], off: &mut usize, cells: usize) -> Result<u64, Error> {
