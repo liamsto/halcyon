@@ -24,6 +24,7 @@ impl CpuSlot {
         Self {
             owner: AtomicUsize::new(NO_HART),
             local: CpuLocal {
+                hart_id: Cell::new(NO_HART),
                 interrupt_disable_depth: Cell::new(0),
                 interrupts_were_enabled: Cell::new(false),
             },
@@ -32,6 +33,7 @@ impl CpuSlot {
 }
 
 struct CpuLocal {
+    hart_id: Cell<usize>,
     interrupt_disable_depth: Cell<usize>,
     interrupts_were_enabled: Cell<bool>,
 }
@@ -64,6 +66,8 @@ pub unsafe fn init_current_cpu(hart_id: usize) {
             .compare_exchange(NO_HART, hart_id, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
+            slot.local.hart_id.set(hart_id);
+
             // SAFETY: Only Rust code in this module reads `tp`, and it expects a `CpuLocal`
             // pointer. This hart owns `slot`.
             unsafe {
@@ -93,8 +97,20 @@ fn current_cpu() -> &'static CpuLocal {
     unsafe { &*ptr }
 }
 
+/// Returns the ID of the current hart.
+///
+/// # Panics
+/// Panics if [`init_current_cpu`] hasn't been called on this hart.
+pub(crate) fn hart_id() -> usize {
+    current_cpu().hart_id.get()
+}
+
 /// Stops the current hart forever.
 pub fn halt() -> ! {
+    // SAFETY: Clearing `sie` only masks interrupts. With every source masked, nothing gets handled
+    // on this hart anymore.
+    unsafe { asm!("csrw sie, zero", options(nostack)) };
+
     loop {
         // SAFETY: `wfi` only pauses the hart until an interrupt is pending.
         unsafe { asm!("wfi", options(nomem, nostack)) };
@@ -118,9 +134,12 @@ fn disable_interrupts() {
     unsafe { asm!("csrci sstatus, 2", options(nostack)) };
 }
 
+/// Lets the current hart take the interrupts enabled in `sie`.
+///
 /// # Safety
-/// The trap vector must be ready to handle interrupts.
-unsafe fn enable_interrupts() {
+/// - The trap vector must be ready to handle interrupts.
+/// - The hart must not hold a [`Spinlock`](crate::sync::Spinlock).
+pub unsafe fn enable_interrupts() {
     // SAFETY: The caller guarantees interrupts can be handled.
     unsafe { asm!("csrsi sstatus, 2", options(nostack)) };
 }
