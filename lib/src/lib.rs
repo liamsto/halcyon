@@ -4,6 +4,7 @@ pub mod console;
 pub mod cpu;
 pub mod dtb;
 pub mod mem;
+pub mod plic;
 pub mod sbi;
 pub mod sync;
 pub mod trap;
