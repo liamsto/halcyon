@@ -12,7 +12,7 @@ use core::{
 };
 use lib::{
     cpu::{self, init_current_cpu},
-    dtb, mem, println,
+    dtb, mem, plic, println,
     sbi::{self, ResetReason, ResetType},
     trap,
 };
@@ -49,7 +49,7 @@ pub extern "C" fn entry(hart_id: usize, opaque: usize) -> ! {
         /*
          * TODO:
          * global initialization here before we release any secondaries (these aren't really in any particular order)
-         * - initialize interrupt controller/timer
+         * - initialize timer
          * - discover harts
          */
 
@@ -57,11 +57,17 @@ pub extern "C" fn entry(hart_id: usize, opaque: usize) -> ! {
             panic!("failed to parse DTB at {opaque:#x}: {err:?}");
         });
 
-        // SAFETY: This is the boot hart, its per-hart state is set up, and the secondaries wait
+        // SAFETY: This is the boot hart, we've got per-hart state set up, and the secondaries
         // have to wait until `BOOT_READY` gets set. Until now the kernel has only used its own image.
         unsafe { mem::init(&boot_info) };
 
+        // SAFETY: This is the boot hart, we just used`mem::init` to map the PLIC
+        unsafe { plic::init(&boot_info) };
+
         BOOT_STATE.store(BOOT_READY, Ordering::Release);
+
+        // SAFETY: `trap::init` gets installed by the trap vector, and won't hold a lock
+        unsafe { cpu::enable_interrupts() };
 
         kmain(hart_id, &boot_info)
     } else {
@@ -73,6 +79,11 @@ pub extern "C" fn entry(hart_id: usize, opaque: usize) -> ! {
 
         // SAFETY: The boot hart sets `BOOT_READY` after `mem::init` returns.
         unsafe { mem::init_hart() };
+
+        plic::init_hart();
+
+        // SAFETY: same as previous call
+        unsafe { cpu::enable_interrupts() };
 
         secondary_main(hart_id, opaque)
     }
