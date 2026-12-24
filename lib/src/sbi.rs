@@ -16,6 +16,9 @@ const FID_MIMPID: usize = 6;
 const EXT_TIME: usize = 0x5449_4D45;
 const FID_SET_TIMER: usize = 0;
 
+const EXT_HSM: usize = 0x0048_534D;
+const FID_HART_START: usize = 0;
+
 const EXT_SRST: usize = 0x5352_5354;
 const FID_SYSTEM_RESET: usize = 0;
 
@@ -245,6 +248,23 @@ pub fn set_timer(time: u64) -> Result<(), Error> {
     // SAFETY: Programming the timer has no memory effects. `usize` is 64 bits on this target, so
     // `time` fits in one argument.
     unsafe { call(EXT_TIME, FID_SET_TIMER, time as usize, 0, 0) }.map(drop)
+}
+
+/// Starts a stopped hart.
+///
+/// The hart begins in supervisor mode at physical address `start_addr`, with paging and
+/// interrupts off, its ID in `a0` and `opaque` in `a1`. Its other registers hold garbage. The
+/// call can return before the hart runs its first instruction.
+///
+/// Fails with [`Error::AlreadyAvailable`] if the hart is already running.
+///
+/// # Safety
+/// `start_addr` must be the physical address of code that is safe to run from that state, next
+/// to the harts that are already running.
+pub unsafe fn hart_start(hart: usize, start_addr: usize, opaque: usize) -> Result<(), Error> {
+    // SAFETY: The caller guarantees the hart has valid code to run. The call doesn't touch the
+    // memory of the calling hart.
+    unsafe { call(EXT_HSM, FID_HART_START, hart, start_addr, opaque) }.map(drop)
 }
 
 /// Kind of system reset.

@@ -9,26 +9,36 @@ use core::{
     panic::PanicInfo,
     ptr::addr_of_mut,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 use lib::{
     cpu::{self, init_current_cpu},
     dtb, mem, plic, println,
     sbi::{self, ResetReason, ResetType},
-    trap,
+    timer, trap,
 };
 
 const NO_HART: usize = usize::MAX;
 const BOOT_NOT_READY: usize = 0;
 const BOOT_READY: usize = 1;
 
+/// How long the boot hart waits for the other harts to come online.
+const START_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[unsafe(link_section = ".data.boot")]
 static BOOT_HART: AtomicUsize = AtomicUsize::new(NO_HART);
 #[unsafe(link_section = ".data.boot")]
 static BOOT_STATE: AtomicUsize = AtomicUsize::new(BOOT_NOT_READY);
 
+/// Harts that finished setting themselves up, the boot hart included.
+static ONLINE: AtomicUsize = AtomicUsize::new(0);
+
 unsafe extern "C" {
     static mut __bss_start: u8;
     static mut __bss_end: u8;
+
+    // Where every hart enters the kernel, in `asm/boot.s`.
+    fn _start();
 }
 
 global_asm!(include_str!("asm/boot.s"));
@@ -46,12 +56,7 @@ pub extern "C" fn entry(hart_id: usize, opaque: usize) -> ! {
 
         unsafe { init_current_cpu(hart_id) };
 
-        /*
-         * TODO:
-         * global initialization here before we release any secondaries (these aren't really in any particular order)
-         * - initialize timer
-         * - discover harts
-         */
+        // Everything global gets set up here, before any secondary is released.
 
         let boot_info = unsafe { dtb::parse(opaque) }.unwrap_or_else(|err| {
             panic!("failed to parse DTB at {opaque:#x}: {err:?}");
@@ -64,7 +69,12 @@ pub extern "C" fn entry(hart_id: usize, opaque: usize) -> ! {
         // SAFETY: This is the boot hart, we just used`mem::init` to map the PLIC
         unsafe { plic::init(&boot_info) };
 
+        timer::init(&boot_info);
+
         BOOT_STATE.store(BOOT_READY, Ordering::Release);
+        ONLINE.fetch_add(1, Ordering::Relaxed);
+
+        start_secondaries(&boot_info, hart_id, opaque);
 
         // SAFETY: `trap::init` gets installed by the trap vector, and won't hold a lock
         unsafe { cpu::enable_interrupts() };
@@ -81,56 +91,72 @@ pub extern "C" fn entry(hart_id: usize, opaque: usize) -> ! {
         unsafe { mem::init_hart() };
 
         plic::init_hart();
+        timer::init_hart();
 
         // SAFETY: same as previous call
         unsafe { cpu::enable_interrupts() };
+
+        ONLINE.fetch_add(1, Ordering::Relaxed);
 
         secondary_main(hart_id, opaque)
     }
 }
 
-fn kmain(hart_id: usize, boot_info: &dtb::Info<'_>) -> ! {
+/// Get every other hart running and wait for them to be online.
+///
+/// A hart that fails to start or doesn't come online in time is reported and left out.
+fn start_secondaries(boot_info: &dtb::Info<'_>, boot_hart: usize, opaque: usize) {
+    let start = (_start as *const ()).addr();
+
+    // The boot hart is online already.
+    let mut expected = 1;
+    for &hart in boot_info.harts() {
+        if hart == boot_hart {
+            continue;
+        }
+
+        // SAFETY: The kernel image is identity mapped, so the address of `_start` is physical.
+        // `_start` only needs the hart ID in `a0`, and gives every hart its own stack.
+        match unsafe { sbi::hart_start(hart, start, opaque) } {
+            Ok(()) => {}
+            // The hart is in `_start` already. Firmware that can't keep harts stopped drops all
+            // of them there at once.
+            Err(sbi::Error::AlreadyAvailable | sbi::Error::NotSupported) => {}
+            Err(err) => {
+                println!("hart {hart} failed to start: {err}");
+                continue;
+            }
+        }
+        expected += 1;
+    }
+
+    let deadline = timer::now() + START_TIMEOUT;
+    while ONLINE.load(Ordering::Relaxed) < expected {
+        if timer::now() >= deadline {
+            println!(
+                "only {} of {expected} started harts came online",
+                ONLINE.load(Ordering::Relaxed)
+            );
+            break;
+        }
+        spin_loop();
+    }
+}
+
+fn kmain(_hart_id: usize, boot_info: &dtb::Info<'_>) -> ! {
     // do kernel stuff
     println!("\u{1B}[{}m[Halcyon - Boot Complete]\u{1B}[0m", 32);
-    println!("Boot hart: {}", hart_id);
+    println!("Harts online: {}", ONLINE.load(Ordering::Relaxed));
 
-    if let Some(model) = boot_info.model {
-        println!("Device Tree Model: {}", model);
+    if let Some(freq) = boot_info.timebase_freq {
+        println!("Timebase frequency: {} Hz", freq);
     }
 
-    println!("DTB boot CPU ID: {}", boot_info.boot_cpuid);
-    println!("Detected harts: {}", boot_info.harts().len());
-    for hart in boot_info.harts() {
-        println!("  hart {}", hart);
+    // Boot done before first tick, waiting for one shows the timer interrupts
+    while timer::ticks() == 0 {
+        cpu::wait_for_interrupt();
     }
-
-    println!("Memory ranges: {}", boot_info.mem().len());
-    for range in boot_info.mem() {
-        println!(
-            "  {:#x}..{:#x}",
-            range.base,
-            range.base.saturating_add(range.size)
-        );
-    }
-
-    println!("Memreserve ranges: {}", boot_info.memreserve().len());
-    for range in boot_info.memreserve() {
-        println!(
-            "  {:#x}..{:#x}",
-            range.base,
-            range.base.saturating_add(range.size)
-        );
-    }
-
-    println!(
-        "Specification Version: {}\nVendor ID: {}\nSBI Implementation ID: {}\nSBI Implementation Version: {}\nMachine Architecture ID: {}\nMachine Implementation ID: {}\n",
-        sbi::spec_version(),
-        sbi::mvendorid(),
-        sbi::impl_id(),
-        sbi::impl_version(),
-        sbi::marchid(),
-        sbi::mimpid()
-    );
+    println!("Timer ticks: {}", timer::ticks());
 
     println!("Hello from RISC-V and the SBI!");
     let err = sbi::system_reset(ResetType::SHUTDOWN, ResetReason::NO_REASON);
@@ -146,7 +172,10 @@ fn is_boot_hart(hart_id: usize) -> bool {
 }
 
 fn secondary_main(_hart_id: usize, _opaque: usize) -> ! {
-    cpu::halt()
+    // Nothing to run yet. The hart keeps taking its interrupts, which `cpu::halt` would mask.
+    loop {
+        cpu::wait_for_interrupt();
+    }
 }
 
 fn clear_bss() {

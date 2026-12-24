@@ -62,6 +62,8 @@ pub struct Info<'a> {
     pub blob: &'a [u8],
     pub model: Option<&'a str>,
     pub boot_cpuid: u32,
+    /// How many times a second the `time` CSR counts up.
+    pub timebase_freq: Option<u64>,
     /// The first PLIC in the tree.
     pub plic: Option<Plic>,
     mem: [Range; MAX_RANGES],
@@ -80,6 +82,7 @@ impl<'a> Info<'a> {
             blob,
             model: None,
             boot_cpuid,
+            timebase_freq: None,
             plic: None,
             mem: [Range::EMPTY; MAX_RANGES],
             mem_len: 0,
@@ -423,6 +426,7 @@ impl<'a> Parser<'_, 'a> {
 
         let name = str_at(self.strings, name_off)?;
         let is_root = self.depth == 1 && self.stack[0].name.is_empty();
+        let in_cpus = self.depth >= 2 && self.stack[1].name == "cpus";
         let node = &mut self.stack[self.depth - 1];
 
         match name {
@@ -441,6 +445,14 @@ impl<'a> Parser<'_, 'a> {
                 _ => {}
             },
             "model" if is_root => self.info.model = first_str(value)?,
+            // Set once on `/cpus`, or on each hart with the same value.
+            "timebase-frequency" if in_cpus => {
+                self.info.timebase_freq = Some(match value.len() {
+                    4 => u64::from(be32(value, 0)?),
+                    8 => be64(value, 0)?,
+                    _ => return Err(Error::BadCells),
+                });
+            }
             "reg" => node.reg = Some(value),
             "status" => node.status = first_str(value)?,
             "phandle" => node.phandle = Some(one_cell(value)?),

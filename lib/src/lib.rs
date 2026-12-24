@@ -7,4 +7,5 @@ pub mod mem;
 pub mod plic;
 pub mod sbi;
 pub mod sync;
+pub mod timer;
 pub mod trap;

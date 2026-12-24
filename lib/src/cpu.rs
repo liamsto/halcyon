@@ -112,9 +112,16 @@ pub fn halt() -> ! {
     unsafe { asm!("csrw sie, zero", options(nostack)) };
 
     loop {
-        // SAFETY: `wfi` only pauses the hart until an interrupt is pending.
-        unsafe { asm!("wfi", options(nomem, nostack)) };
+        wait_for_interrupt();
     }
+}
+
+/// Pauses the current hart until an interrupt is pending.
+///
+/// Can also return with nothing pending, so callers have to check what they wait for.
+pub fn wait_for_interrupt() {
+    // SAFETY: `wfi` only pauses the hart until an interrupt is pending.
+    unsafe { asm!("wfi", options(nomem, nostack)) };
 }
 
 fn interrupts_enabled() -> bool {

@@ -1,6 +1,6 @@
 //! Trap handling.
 
-use crate::plic;
+use crate::{plic, timer};
 use core::{
     arch::{asm, global_asm},
     fmt,
@@ -9,6 +9,8 @@ use core::{
 
 const SCAUSE_INTERRUPT: usize = 1 << (usize::BITS - 1);
 
+/// Number of the supervisor timer interrupt in `scause`, `sie` and `sip`.
+pub(crate) const S_TIMER: usize = 5;
 /// Number of the supervisor external interrupt in `scause`, `sie` and `sip`.
 pub(crate) const S_EXTERNAL: usize = 9;
 
@@ -90,6 +92,7 @@ extern "C" fn handle(frame: &TrapFrame) {
     let code = scause & !SCAUSE_INTERRUPT;
     if scause & SCAUSE_INTERRUPT != 0 {
         match code {
+            S_TIMER => timer::handle(),
             S_EXTERNAL => plic::handle(),
             // No other interrupts enabled yet
             _ => panic!("unexpected interrupt {code}\n{frame}"),
