@@ -1,6 +1,6 @@
-.equ BOOT_MAX_CPUS, 32
-.equ BOOT_STACK_SIZE, 16384
-.equ BOOT_STACK_SHIFT, 14   /* log2(16384) */
+/*
+ * Operands in braces get filled by global_asm!
+ */
 
 .section .data.boot
 .balign 8
@@ -38,22 +38,28 @@ _start:
     csrci sstatus, 2
 
     /*
-     * Allocate stack slot by arrival order
+     * Allocate a slot of stacks by arrival order
      * t2 receives the old value of __boot_stack_next
      */
     la      t0, __boot_stack_next
     li      t1, 1
     amoadd.d.aq t2, t1, (t0)
 
-    li      t3, BOOT_MAX_CPUS
+    li      t3, {MAX_CPUS}
     bgeu    t2, t3, .Lno_stack
 
-    la      t0, __boot_stacks_start
-    slli    t2, t2, BOOT_STACK_SHIFT
+    /* t0 = start of this hart's slot */
+    li      t1, {SLOT_SIZE}
+    mul     t2, t2, t1
+    la      t0, {stacks}
     add     t0, t0, t2
-    li      t1, BOOT_STACK_SIZE
+
+    li      t1, {STACK_TOP}
     add     sp, t0, t1
-    andi    sp, sp, -16
+
+    /* entry takes the top of the trap stack as its third argument */
+    li      t1, {TRAP_STACK_TOP}
+    add     a2, t0, t1
 
     tail    entry
 
