@@ -7,7 +7,8 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-pub(crate) const MAX_CPUS: usize = 32;
+/// How many harts the kernel can run.
+pub const MAX_CPUS: usize = 32;
 
 const NO_HART: usize = usize::MAX;
 const SSTATUS_SIE: usize = 1 << 1;
