@@ -208,8 +208,6 @@ impl<'a> Node<'a> {
 }
 
 /// The big parts are borrowed, so that building a parser doesn't copy them around the stack.
-/// TODO: idk if this is super sustainable long term. Need to either raise the stack size
-/// or be smarter with our stack allocations, because right now we don't have much headroom.
 struct Parser<'p, 'a> {
     structure: &'a [u8],
     strings: &'a [u8],
@@ -223,17 +221,16 @@ struct Parser<'p, 'a> {
     info: &'p mut Info<'a>,
 }
 
-/// Parses a flattened device tree passed by the SBI in `a1`.
+/// Parses the flattened device tree at `base`.
 ///
 /// # Safety
-/// `addr` must point to a valid, mapped FDT blob that lives as long as the
+/// `base` must point to a valid, mapped FDT blob that lives as long as the
 /// returned references are used.
-pub unsafe fn parse<'a>(addr: usize) -> Result<Info<'a>, Error> {
-    if addr == 0 {
+pub unsafe fn parse<'a>(base: *const u8) -> Result<Info<'a>, Error> {
+    if base.is_null() {
         return Err(Error::Null);
     }
 
-    let base = addr as *const u8;
     let header = unsafe { read_header(base)? };
     let blob = unsafe { slice::from_raw_parts(base, header.total) };
     let mut info = Info::empty(blob, header.boot_cpuid);
