@@ -1,6 +1,10 @@
 //! Trap handling.
 
-use crate::{plic, timer};
+use crate::{
+    plic,
+    stack::{self, Area},
+    timer,
+};
 use core::{
     arch::{asm, global_asm},
     fmt,
@@ -13,6 +17,12 @@ const SCAUSE_INTERRUPT: usize = 1 << (usize::BITS - 1);
 pub(crate) const S_TIMER: usize = 5;
 /// Number of the supervisor external interrupt in `scause`, `sie` and `sip`.
 pub(crate) const S_EXTERNAL: usize = 9;
+
+const LOAD_PAGE_FAULT: usize = 13;
+const STORE_PAGE_FAULT: usize = 15;
+
+/// `x2` is the stack pointer.
+const REG_SP: usize = 2;
 
 /// ABI names of `x0` through `x31`.
 const REG_NAMES: [&str; 32] = [
@@ -33,7 +43,7 @@ unsafe extern "C" {
     fn trap_entry();
 }
 
-/// State of the interrupted code, saved on its stack by `trap_entry`.
+/// State of the interrupted code, saved on the trap stack by `trap_entry`.
 #[repr(C)]
 struct TrapFrame {
     /// `regs[n]` holds `xn`.
@@ -68,14 +78,27 @@ impl fmt::Display for TrapFrame {
 /// `stvec` is per-hart, so every hart must call this. Until it does, a trap on that hart jumps to
 /// whatever address the firmware left behind.
 ///
-/// Traps are handled on the stack of the code they interrupt.
-pub fn init() {
+/// Traps are handled on the stack that ends at `stack_top`. Every trap starts at its top. A
+/// trap taken while another one is handled overwrites the state of that one, so it always
+/// panics.
+///
+/// # Safety
+/// `stack_top` must be the 16-byte aligned end of a writable stack that stays mapped and that
+/// only the traps of this hart use, like the trap stacks in [`stack`].
+pub unsafe fn init(stack_top: usize) {
     let entry = (trap_entry as *const ()).addr();
 
-    // SAFETY: `trap_entry` handles every trap taken from S-mode. It's 4-byte aligned, which
+    // SAFETY: `trap_entry` handles every trap taken from S-mode, on the stack it finds in
+    // `sscratch`, which is in place before `stvec` points to it. It's 4-byte aligned, which
     // leaves the mode bits of `stvec` as zeros and picks direct mode.
     unsafe {
-        asm!("csrw stvec, {}", in(reg) entry, options(nomem, nostack));
+        asm!(
+            "csrw sscratch, {stack_top}",
+            "csrw stvec, {entry}",
+            stack_top = in(reg) stack_top,
+            entry = in(reg) entry,
+            options(nomem, nostack),
+        );
     }
 }
 
@@ -90,7 +113,11 @@ extern "C" fn handle(frame: &TrapFrame) {
     }
 
     let code = scause & !SCAUSE_INTERRUPT;
+    // This frame took the place of the one that the interrupted handler would return with.
+    let nested = stack::on_trap_stack(frame.regs[REG_SP]);
+
     if scause & SCAUSE_INTERRUPT != 0 {
+        assert!(!nested, "interrupt {code} while handling a trap\n{frame}");
         match code {
             S_TIMER => timer::handle(),
             S_EXTERNAL => plic::handle(),
@@ -100,10 +127,15 @@ extern "C" fn handle(frame: &TrapFrame) {
         return;
     }
 
-    panic!(
-        "{} (exception {code}), stval={stval:#x}\n{frame}",
-        exception_name(code)
-    );
+    // Guard pages are never mapped, so a page fault on one is a stack that ran out.
+    let page_fault = matches!(code, LOAD_PAGE_FAULT | STORE_PAGE_FAULT);
+    let name = match stack::area(stval) {
+        Some(Area::Guard) if page_fault => "stack overflow",
+        Some(Area::TrapGuard) if page_fault => "trap stack overflow",
+        _ => exception_name(code),
+    };
+    let nested = if nested { " while handling a trap" } else { "" };
+    panic!("{name} (exception {code}){nested}, stval={stval:#x}\n{frame}");
 }
 
 fn exception_name(code: usize) -> &'static str {
@@ -118,8 +150,8 @@ fn exception_name(code: usize) -> &'static str {
         7 => "store access fault",
         8 => "environment call from U-mode",
         12 => "instruction page fault",
-        13 => "load page fault",
-        15 => "store page fault",
+        LOAD_PAGE_FAULT => "load page fault",
+        STORE_PAGE_FAULT => "store page fault",
         _ => "unknown exception",
     }
 }
