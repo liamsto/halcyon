@@ -1,6 +1,6 @@
 //! Physical frame allocation.
 
-use super::PAGE_SIZE;
+use super::{PAGE_SIZE, PhysAddr};
 use core::{ops::Range, slice};
 
 const BITS_PER_WORD: usize = usize::BITS as usize;
@@ -27,13 +27,13 @@ impl FrameAlloc {
     ///
     /// # Safety
     /// `span` must be page aligned. `storage` must be the address of
-    /// [`bitmap_size`](Self::bitmap_size) bytes of writable, word aligned memory that nothing else
+    /// [`bitmap_size`](Self::bitmap_size) bytes of writable, word aligned RAM that nothing else
     /// uses from now on.
-    pub(super) unsafe fn new(span: &Range<usize>, storage: usize) -> Self {
+    pub(super) unsafe fn new(span: &Range<usize>, storage: PhysAddr) -> Self {
         let words = Self::bitmap_size(span) / size_of::<usize>();
         // SAFETY: The caller hands over `storage`, which is big enough for `words` words.
         let bitmap = unsafe {
-            let ptr = storage as *mut usize;
+            let ptr = storage.as_ptr::<usize>();
             ptr.write_bytes(0xFF, words);
             slice::from_raw_parts_mut(ptr, words)
         };
@@ -65,7 +65,7 @@ impl FrameAlloc {
     /// Allocates `count` contiguous frames, aligned to `align` frames, and returns their address.
     ///
     /// `align` must be a power of two.
-    pub(super) fn alloc(&mut self, count: usize, align: usize) -> Option<usize> {
+    pub(super) fn alloc(&mut self, count: usize, align: usize) -> Option<PhysAddr> {
         let total = self.bitmap.len() * BITS_PER_WORD;
         // Alignment applies to the frame number, and `base` isn't necessarily aligned.
         let base = self.base;
@@ -85,7 +85,7 @@ impl FrameAlloc {
             if start == self.hint {
                 self.hint = start + count;
             }
-            return Some((base + start) * PAGE_SIZE);
+            return Some(PhysAddr::new((base + start) * PAGE_SIZE));
         }
 
         None
@@ -95,7 +95,8 @@ impl FrameAlloc {
     ///
     /// # Panics
     /// Panics if any of the frames is already free.
-    pub(super) fn free(&mut self, addr: usize, count: usize) {
+    pub(super) fn free(&mut self, addr: PhysAddr, count: usize) {
+        let addr = addr.get();
         let start = addr / PAGE_SIZE - self.base;
         for bit in start..start + count {
             assert!(self.is_used(bit), "double free of frame at {addr:#x}");
