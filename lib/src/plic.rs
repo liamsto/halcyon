@@ -8,7 +8,8 @@
 
 use crate::{
     cpu::{self, MAX_CPUS},
-    dtb, mem,
+    dtb,
+    mem::{self, PhysAddr},
     sync::Spinlock,
     trap,
 };
@@ -37,7 +38,7 @@ pub type Handler = fn(irq: u32);
 static PLIC: Spinlock<Option<Plic>> = Spinlock::new(None);
 
 struct Plic {
-    /// Address of the registers.
+    /// Address the registers are mapped at.
     base: usize,
     /// Highest source ID.
     sources: u32,
@@ -132,7 +133,7 @@ pub unsafe fn init(info: &dtb::Info<'_>) {
     let reg = mem::addr_range(&node.reg);
 
     let mut plic = Plic {
-        base: reg.start,
+        base: PhysAddr::new(reg.start).as_ptr::<u8>().addr(),
         sources: node.sources,
         contexts: [None; MAX_CPUS],
     };
