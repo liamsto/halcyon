@@ -2,6 +2,7 @@
 //!
 //! See the [SBI specification](https://github.com/riscv-non-isa/riscv-sbi-doc).
 
+use crate::mem::PhysAddr;
 use core::{arch::asm, error, fmt};
 
 const EXT_BASE: usize = 0x10;
@@ -259,12 +260,12 @@ pub fn set_timer(time: u64) -> Result<(), Error> {
 /// Fails with [`Error::AlreadyAvailable`] if the hart is already running.
 ///
 /// # Safety
-/// `start_addr` must be the physical address of code that is safe to run from that state, next
-/// to the harts that are already running.
-pub unsafe fn hart_start(hart: usize, start_addr: usize, opaque: usize) -> Result<(), Error> {
+/// `start_addr` must be the address of code that is safe to run from that state, next to the
+/// harts that are already running.
+pub unsafe fn hart_start(hart: usize, start_addr: PhysAddr, opaque: usize) -> Result<(), Error> {
     // SAFETY: The caller guarantees the hart has valid code to run. The call doesn't touch the
     // memory of the calling hart.
-    unsafe { call(EXT_HSM, FID_HART_START, hart, start_addr, opaque) }.map(drop)
+    unsafe { call(EXT_HSM, FID_HART_START, hart, start_addr.get(), opaque) }.map(drop)
 }
 
 /// Kind of system reset.
