@@ -1,6 +1,6 @@
 //! Sv39 page tables.
 
-use super::{PAGE_SIZE, frame::FrameAlloc};
+use super::{PAGE_SIZE, PhysAddr, PhysBuf, frame::FrameAlloc};
 use core::{arch::asm, ops::Range};
 
 const LEVELS: usize = 3;
@@ -8,7 +8,10 @@ const ENTRIES: usize = 512;
 /// Sv39 addresses with bit 38 set must have bits 63..39 set too, so identity mappings end here.
 const IDENTITY_END: usize = 1 << 38;
 
-const SATP_SV39: usize = 8 << 60;
+const SATP_MODE_SHIFT: usize = 60;
+const SATP_MODE_BARE: usize = 0;
+const SATP_MODE_SV39: usize = 8;
+const SATP_PPN_MASK: usize = (1 << 44) - 1;
 
 const PTE_VALID: usize = 1 << 0;
 const PTE_READ: usize = 1 << 1;
@@ -20,6 +23,7 @@ const PTE_DIRTY: usize = 1 << 7;
 /// An entry with none of these set points to the next table.
 const PTE_LEAF: usize = PTE_READ | PTE_WRITE | PTE_EXEC;
 const PTE_PPN_SHIFT: usize = 10;
+const PTE_PPN_MASK: usize = (1 << 44) - 1;
 
 #[repr(C, align(4096))]
 pub(super) struct Table([usize; ENTRIES]);
@@ -44,16 +48,16 @@ impl Access {
     }
 }
 
-/// Allocates an empty page table.
+/// Allocates an empty page table and returns where it is.
 ///
 /// # Panics
 /// Panics if `frames` is out of memory.
-pub(super) fn new_table(frames: &mut FrameAlloc) -> *mut Table {
+pub(super) fn new_table(frames: &mut FrameAlloc) -> PhysAddr {
     let table = frames
         .alloc(1, 1)
-        .expect("out of memory for kernel page tables") as *mut Table;
+        .expect("out of memory for kernel page tables");
     // SAFETY: The frame was just allocated, so nothing else uses it.
-    unsafe { table.write_bytes(0, 1) };
+    unsafe { table.as_ptr::<Table>().write_bytes(0, 1) };
     table
 }
 
@@ -66,7 +70,7 @@ pub(super) fn new_table(frames: &mut FrameAlloc) -> *mut Table {
 /// # Panics
 /// Panics if `range` isn't page aligned, is already mapped, or can't be identity mapped by Sv39.
 pub(super) unsafe fn map(
-    root: *mut Table,
+    root: PhysAddr,
     range: Range<usize>,
     access: Access,
     frames: &mut FrameAlloc,
@@ -92,27 +96,77 @@ pub(super) unsafe fn map(
         let mut table = root;
         for level in (level + 1..LEVELS).rev() {
             // SAFETY: `table` is `root` or a table linked from it, which only this code touches.
-            let entry = unsafe { &mut (*table).0[index(addr, level)] };
+            let entry = unsafe { &mut (*table.as_ptr::<Table>()).0[index(addr, level)] };
             if *entry & PTE_VALID == 0 {
-                let next = new_table(frames);
-                *entry = (next.addr() / PAGE_SIZE) << PTE_PPN_SHIFT | PTE_VALID;
+                *entry = pte(new_table(frames), PTE_VALID);
             }
             assert_eq!(*entry & PTE_LEAF, 0, "{addr:#x} is already mapped");
-            table = ((*entry >> PTE_PPN_SHIFT) * PAGE_SIZE) as *mut Table;
+            table = pte_addr(*entry);
         }
 
         // SAFETY: As above.
-        let entry = unsafe { &mut (*table).0[index(addr, level)] };
+        let entry = unsafe { &mut (*table.as_ptr::<Table>()).0[index(addr, level)] };
         assert_eq!(*entry & PTE_VALID, 0, "{addr:#x} is already mapped");
-        *entry = (addr / PAGE_SIZE) << PTE_PPN_SHIFT | leaf;
+        // The address maps to itself, which is what `PhysAddr::as_ptr` counts on.
+        *entry = pte(PhysAddr::new(addr), leaf);
 
         addr += page_size(level);
     }
 }
 
+/// Look up `addr` in the page table used by the current hart.
+///
+/// Returns the physical memory from where `addr` is mapped to the end of its page, which can
+/// be a large one. `None` if `addr` isn't mapped.
+pub(super) fn translate(addr: usize) -> Option<PhysBuf> {
+    let satp: usize;
+    // SAFETY: Reading `satp` has no side effects.
+    unsafe {
+        asm!("csrr {}, satp", out(reg) satp, options(nomem, nostack));
+    }
+
+    match satp >> SATP_MODE_SHIFT {
+        // Paging is off, so the hart uses `addr` as a physical address.
+        SATP_MODE_BARE => {
+            return Some(PhysBuf {
+                addr: PhysAddr::new(addr),
+                len: usize::MAX - addr,
+            });
+        }
+        SATP_MODE_SV39 => {}
+        _ => return None,
+    }
+
+    // Sv39 only takes addresses that repeat bit 38 in all the bits above it.
+    let upper = addr >> 38;
+    if upper != 0 && upper != usize::MAX >> 38 {
+        return None;
+    }
+
+    let mut table = PhysAddr::new((satp & SATP_PPN_MASK) * PAGE_SIZE);
+    for level in (0..LEVELS).rev() {
+        // SAFETY: `table` is the root of the table this hart uses, or a table linked from it.
+        // Tables don't move around and no entry changes once a hart uses them, so this only
+        // reads memory that nothing writes.
+        let entry = unsafe { (*table.as_ptr::<Table>()).0[index(addr, level)] };
+        if entry & PTE_VALID == 0 {
+            return None;
+        }
+        if entry & PTE_LEAF != 0 {
+            let offset = addr % page_size(level);
+            return Some(PhysBuf {
+                addr: PhysAddr::new(pte_addr(entry).get() + offset),
+                len: page_size(level) - offset,
+            });
+        }
+        table = pte_addr(entry);
+    }
+    None
+}
+
 /// Returns the `satp` value that selects the table at `root`.
-pub(super) fn satp(root: *mut Table) -> usize {
-    SATP_SV39 | (root.addr() / PAGE_SIZE)
+pub(super) fn satp(root: PhysAddr) -> usize {
+    SATP_MODE_SV39 << SATP_MODE_SHIFT | (root.get() / PAGE_SIZE)
 }
 
 /// Switches the current hart to the page table in `satp`.
@@ -138,6 +192,16 @@ pub(super) unsafe fn activate(satp: usize) {
     }
     // A hart ignores writes that select a mode it doesn't implement.
     assert_eq!(actual, satp, "hart doesn't support Sv39 paging");
+}
+
+/// Returns the entry that points to `addr`.
+const fn pte(addr: PhysAddr, flags: usize) -> usize {
+    (addr.get() / PAGE_SIZE) << PTE_PPN_SHIFT | flags
+}
+
+/// Returns the address an entry points to.
+const fn pte_addr(entry: usize) -> PhysAddr {
+    PhysAddr::new((entry >> PTE_PPN_SHIFT & PTE_PPN_MASK) * PAGE_SIZE)
 }
 
 const fn page_size(level: usize) -> usize {
