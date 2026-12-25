@@ -4,9 +4,10 @@ mod frame;
 mod heap;
 mod paging;
 
-use crate::{dtb, sync::Spinlock};
+use crate::{dtb, stack, sync::Spinlock};
 use core::{
     alloc::{GlobalAlloc, Layout},
+    fmt, iter,
     ops::Range,
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -26,6 +27,67 @@ unsafe extern "C" {
     static __kernel_end: u8;
 }
 
+/// An address in physical memory.
+///
+/// Pointers hold virtual addresses, so we figure out the relation between the two through this module. Kernel
+/// memory that goes to the firmware or a device will get its address from [`phys_addr`] or
+/// [`phys_buf`]. An address that comes from them, or from the device tree, gets turned into a
+/// pointer with [`as_ptr`](Self::as_ptr).
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PhysAddr(usize);
+
+impl PhysAddr {
+    pub const fn new(addr: usize) -> Self {
+        Self(addr)
+    }
+
+    pub const fn get(self) -> usize {
+        self.0
+    }
+
+    /// Returns the pointer that the kernel reaches this address through.
+    ///
+    /// Usable only if the address is in RAM, or in device registers that [`init`]
+    /// maps. That holds before [`init`] too, i.e. when paging is off.
+    pub fn as_ptr<T>(self) -> *mut T {
+        // `init` maps every physical address at the same virtual address.
+        self.0 as *mut T
+    }
+}
+
+impl fmt::Debug for PhysAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PhysAddr({:#x})", self.0)
+    }
+}
+
+/// Physical memory.
+#[derive(Copy, Clone, Debug)]
+pub struct PhysBuf {
+    pub addr: PhysAddr,
+    pub len: usize,
+}
+
+/// Returns the physical address that `ptr` is mapped to on the current hart, or `None` if it
+/// isn't mapped.
+pub fn phys_addr<T>(ptr: *const T) -> Option<PhysAddr> {
+    paging::translate(ptr.addr()).map(|page| page.addr)
+}
+
+/// Returns the physical memory behind the start of the `len` bytes at `ptr`, or `None` if `ptr`
+/// isn't mapped on the current hart.
+///
+/// Memory that is in one piece for the kernel can be spread across physical memory.
+/// The result covers as much of the `len` bytes as the page of `ptr` holds. Call again to get
+/// what is left.
+pub fn phys_buf(ptr: *const u8, len: usize) -> Option<PhysBuf> {
+    let page = paging::translate(ptr.addr())?;
+    Some(PhysBuf {
+        addr: page.addr,
+        len: len.min(page.len),
+    })
+}
+
 /// Free physical memory. `None` until [`init`] runs.
 static FRAMES: Spinlock<Option<FrameAlloc>> = Spinlock::new(None);
 
@@ -35,11 +97,12 @@ static KERNEL_SATP: AtomicUsize = AtomicUsize::new(0);
 /// Sets up kernel memory and turns on paging for the boot hart.
 ///
 /// All RAM gets identity mapped:
-/// - kernel code is rwx
+/// - kernel code is rx
 /// - kernel constants are read only,
+/// - the guard pages of the [`stack`]s aren't mapped at all
 /// - everything else as rw
 ///
-/// The registers of the PLIC get identity mapped are rw too. Nothing else is mapped, so other devices
+/// The registers of the PLIC get identity mapped as rw too. Nothing else is mapped, so other devices
 /// will be memory faults. RAM that isn't the kernel image, the device tree, or reserved by the device tree
 /// goes to the kernel's heap.
 ///
@@ -56,6 +119,8 @@ static KERNEL_SATP: AtomicUsize = AtomicUsize::new(0);
 /// half of the Sv39 address space, if PLIC overlaps memory, or if the hart doesn't support
 /// Sv39.
 pub unsafe fn init(info: &dtb::Info<'_>) {
+    // Paging is off until the end of this function, so the addresses of the kernel image, the
+    // device tree and the guard pages are physical here.
     let kernel = (&raw const __kernel_start).addr()..(&raw const __kernel_end).addr();
     let text_end = (&raw const __text_end).addr();
     let rodata_end = (&raw const __rodata_end).addr();
@@ -86,7 +151,7 @@ pub unsafe fn init(info: &dtb::Info<'_>) {
         .expect("no free memory for the frame bitmap");
 
     // SAFETY: `bitmap` is page aligned RAM that is big enough and that nothing else claims.
-    let mut frames = unsafe { FrameAlloc::new(&span, bitmap) };
+    let mut frames = unsafe { FrameAlloc::new(&span, PhysAddr::new(bitmap)) };
     for range in ram.clone() {
         frames.release(range);
     }
@@ -107,9 +172,12 @@ pub unsafe fn init(info: &dtb::Info<'_>) {
     for range in ram {
         for (segment, access) in &segments {
             let part = range.start.max(segment.start)..range.end.min(segment.end);
-            if !part.is_empty() {
+            if part.is_empty() {
+                continue;
+            }
+            for piece in without(part, stack::guards()) {
                 // SAFETY: `root` is a new table that no hart uses yet, and paging is off.
-                unsafe { paging::map(root, part, *access, &mut frames) };
+                unsafe { paging::map(root, piece, *access, &mut frames) };
             }
         }
     }
@@ -122,8 +190,9 @@ pub unsafe fn init(info: &dtb::Info<'_>) {
 
     let satp = paging::satp(root);
     KERNEL_SATP.store(satp, Ordering::Release);
-    // SAFETY: The kernel image, including the boot stacks, is in RAM, and all RAM is identity
-    // mapped with the access the linker script lays out.
+    // SAFETY: The kernel image, including the stacks, is in RAM, and all RAM is identity mapped
+    // with the access the linker script lays out. Nothing uses the guard pages that are left
+    // out.
     unsafe { paging::activate(satp) };
 
     *FRAMES.lock() = Some(frames);
@@ -140,7 +209,7 @@ pub unsafe fn init(info: &dtb::Info<'_>) {
 pub unsafe fn init_hart() {
     let satp = KERNEL_SATP.load(Ordering::Acquire);
     assert_ne!(satp, 0, "mem::init hasn't run on the boot hart");
-    // SAFETY: The kernel page table identity maps the kernel image, including the boot stacks.
+    // SAFETY: The kernel page table identity maps the kernel image, including the stacks.
     unsafe { paging::activate(satp) };
 }
 
@@ -148,6 +217,24 @@ pub(crate) fn addr_range(range: &dtb::Range) -> Range<usize> {
     let base = usize::try_from(range.base).expect("physical addresses fit in usize on RV64");
     let size = usize::try_from(range.size).expect("physical sizes fit in usize on RV64");
     base..base.saturating_add(size)
+}
+
+/// Returns the parts of `range` that are outside every hole, lowest first.
+///
+/// `range` must not be empty. `holes` must go from the lowest to the highest without overlap.
+fn without(
+    range: Range<usize>,
+    holes: impl Iterator<Item = Range<usize>>,
+) -> impl Iterator<Item = Range<usize>> {
+    let mut start = range.start;
+    // The empty hole at the end brings out what is left after the last real one.
+    holes
+        .chain(iter::once(range.end..range.end))
+        .filter_map(move |hole| {
+            let part = start..hole.start.clamp(start, range.end);
+            start = hole.end.clamp(start, range.end);
+            (!part.is_empty()).then_some(part)
+        })
 }
 
 /// Returns the first page aligned address in `within` where `size` bytes miss every reserved
@@ -174,19 +261,23 @@ fn find_unreserved(
     }
 }
 
-// SAFETY: Frames are identity mapped as writable by `init` and will be mapped forever. The lock
-// makes calls safe from any hart, and the frame allocator won't alloc from the heap.
+// SAFETY: `init` maps every frame as writable where `PhysAddr::as_ptr` points, with frames that
+// follow each other in the same order, and the mappings stay forever. The lock makes calls safe
+// from any hart, and the frame allocator won't alloc from the heap.
 unsafe impl PageSource for Spinlock<Option<FrameAlloc>> {
     unsafe fn alloc_pages(&self, count: usize, align: usize) -> Option<NonNull<u8>> {
         let addr = self.lock().as_mut()?.alloc(count, align)?;
-        NonNull::new(addr as *mut u8)
+        NonNull::new(addr.as_ptr())
     }
 
     unsafe fn dealloc_pages(&self, base: NonNull<u8>, count: usize) {
+        // The pages came from `alloc_pages` as one run of frames, so the first one is enough to
+        // find all of them.
+        let addr = phys_addr(base.as_ptr()).expect("pages from `alloc_pages` stay mapped");
         self.lock()
             .as_mut()
             .expect("pages can only come from an initialized frame allocator")
-            .free(base.addr().get(), count);
+            .free(addr, count);
     }
 }
 
