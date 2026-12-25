@@ -12,9 +12,12 @@ use core::{
     time::Duration,
 };
 use lib::{
-    cpu::{self, init_current_cpu},
-    dtb, mem, plic, println,
+    cpu::{self, MAX_CPUS, init_current_cpu},
+    dtb,
+    mem::{self, PhysAddr},
+    plic, println,
     sbi::{self, ResetReason, ResetType},
+    stack::{self, STACKS},
     timer, trap,
 };
 
@@ -41,13 +44,24 @@ unsafe extern "C" {
     fn _start();
 }
 
-global_asm!(include_str!("asm/boot.s"));
+global_asm!(
+    include_str!("asm/boot.s"),
+    MAX_CPUS = const MAX_CPUS,
+    SLOT_SIZE = const stack::SLOT_SIZE,
+    STACK_TOP = const stack::STACK_TOP,
+    TRAP_STACK_TOP = const stack::TRAP_STACK_TOP,
+    stacks = sym STACKS,
+);
 
+/// Where `_start` sends every hart, with `opaque` being the address of the device tree and
+/// `trap_stack` the top of the hart's trap stack.
 #[unsafe(no_mangle)]
-pub extern "C" fn entry(hart_id: usize, opaque: usize) -> ! {
+pub extern "C" fn entry(hart_id: usize, opaque: usize, trap_stack: usize) -> ! {
     // stvec is per-hart, so secondaries need this too. It comes first so a fault anywhere later
     // in boot gets reported.
-    trap::init();
+    // SAFETY: `_start` gave this hart its own stacks, and `trap_stack` is the top of the one
+    // set aside for traps.
+    unsafe { trap::init(trap_stack) };
 
     let boot = is_boot_hart(hart_id);
 
@@ -58,7 +72,8 @@ pub extern "C" fn entry(hart_id: usize, opaque: usize) -> ! {
 
         // Everything global gets set up here, before any secondary is released.
 
-        let boot_info = unsafe { dtb::parse(opaque) }.unwrap_or_else(|err| {
+        let dtb = PhysAddr::new(opaque).as_ptr();
+        let boot_info = unsafe { dtb::parse(dtb) }.unwrap_or_else(|err| {
             panic!("failed to parse DTB at {opaque:#x}: {err:?}");
         });
 
@@ -106,7 +121,8 @@ pub extern "C" fn entry(hart_id: usize, opaque: usize) -> ! {
 ///
 /// A hart that fails to start or doesn't come online in time is reported and left out.
 fn start_secondaries(boot_info: &dtb::Info<'_>, boot_hart: usize, opaque: usize) {
-    let start = (_start as *const ()).addr();
+    // Firmware starts a hart before paging is ready, so we need to know where `_start` actually is.
+    let start = mem::phys_addr(_start as *const ()).expect("the kernel image is mapped");
 
     // The boot hart is online already.
     let mut expected = 1;
@@ -115,8 +131,7 @@ fn start_secondaries(boot_info: &dtb::Info<'_>, boot_hart: usize, opaque: usize)
             continue;
         }
 
-        // SAFETY: The kernel image is identity mapped, so the address of `_start` is physical.
-        // `_start` only needs the hart ID in `a0`, and gives every hart its own stack.
+        // SAFETY: `_start` just needs the hart ID in `a0`, every hart gets its own stacks.
         match unsafe { sbi::hart_start(hart, start, opaque) } {
             Ok(()) => {}
             // The hart is in `_start` already. Firmware that can't keep harts stopped drops all
