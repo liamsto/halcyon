@@ -3,9 +3,6 @@ ENTRY(_start)
 
 BASE_ADDRESS = 0x80200000;
 
-MAX_CPUS = 32;
-STACK_SIZE = 0x4000; /* 16 KiB */
-
 SECTIONS
 {
   . = BASE_ADDRESS;
@@ -46,14 +43,14 @@ SECTIONS
     __bss_end = .;
   }
 
+  /*
+   * The stacks of every hart, laid out by lib/src/stack.rs. They stay out of .bss because the
+   * boot hart clears that while it runs on one of them.
+   */
   . = ALIGN(4096);
-  .boot_stacks (NOLOAD) : {
-    __boot_stacks_start = .;
-    . += STACK_SIZE * MAX_CPUS;
-    __boot_stacks_end = .;
+  .stacks (NOLOAD) : {
+    KEEP(*(.stacks))
   }
-
-  __stack_top = __boot_stacks_end;
 
   . = ALIGN(4096);
   __kernel_end = .;
