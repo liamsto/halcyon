@@ -11,14 +11,15 @@
 
 trap_entry:
     /*
-     * Traps only come from S-mode, so sp is already a valid kernel stack.
-     * The frame goes directly below whatever got interrupted.
+     * sscratch holds the top of this hart's trap stack. Swapping it with sp gets a stack that
+     * works whatever state the interrupted one is in, without a register to spare.
      */
+    csrrw   sp, sscratch, sp
     addi    sp, sp, -{FRAME_SIZE}
 
     sd      zero, 0(sp)
     sd      ra, 8(sp)
-    /* sp is stored below, once t0 is free to hold its original value */
+    /* sp is stored below, once t0 is free to fetch its original value */
     sd      gp, 24(sp)
     sd      tp, 32(sp)
     sd      t0, 40(sp)
@@ -49,7 +50,12 @@ trap_entry:
     sd      t5, 240(sp)
     sd      t6, 248(sp)
 
+    /*
+     * The interrupted sp comes back out of sscratch, which gets the top of the trap stack
+     * again for the next trap.
+     */
     addi    t0, sp, {FRAME_SIZE}
+    csrrw   t0, sscratch, t0
     sd      t0, 16(sp)
 
     /*
@@ -98,7 +104,7 @@ trap_entry:
     ld      t4, 232(sp)
     ld      t5, 240(sp)
     ld      t6, 248(sp)
-    /* sp goes last, every load above is relative to it */
+    /* sp goes last, every load above is relative to it. This leaves the trap stack empty. */
     ld      sp, 16(sp)
 
     sret
